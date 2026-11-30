@@ -117,7 +117,17 @@ The **parser** module performs language‑specific number conversion (Arabic →
 ---
 
 ## License
-This project is released under a **custom permissive license**. You may use, modify, and distribute the software for any purpose, provided that you retain the original copyright notice.
+© 2026 Dukaan Dost. All Rights Reserved.
+
+Dukaan Dost and its original source code, software implementation, system architecture, UI designs, branding, documentation, and associated project materials are proprietary intellectual property of their respective owner.
+
+No person or organization may copy, reproduce, modify, redistribute, publish, sell, sublicense, or commercially exploit these materials without prior written authorization from the owner, except as permitted by applicable law.
+
+Customer data is stored locally in the browser's `localStorage` and never transmitted to external servers.
+
+Voice commands are processed locally using the Web Speech API; no audio is sent to any server.
+
+For permission requests, contact placeholder@example.com.
 
 ---
 

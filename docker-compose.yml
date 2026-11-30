@@ -1,0 +1,7 @@
+services:
+  dukaan-dost:
+    build: .
+    container_name: dukaan-dost-app
+    ports:
+      - "3000:3000"
+    restart: unless-stopped

@@ -127,7 +127,7 @@ Customer data is stored locally in the browser's `localStorage` and never transm
 
 Voice commands are processed locally using the Web Speech API; no audio is sent to any server.
 
-For permission requests, contact placeholder@example.com.
+For permission requests, contact connectaryann.ai@gmail.com.
 
 ---
 

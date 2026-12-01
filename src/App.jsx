@@ -960,7 +960,7 @@ export default function App() {
             <strong>Privacy &amp; Data Handling:</strong> Customer records and transactions are stored locally in your browser's <code>localStorage</code> and are not transmitted to any Dukaan Dost server. Voice recognition uses your browser's Web Speech API, which may rely on browser or operating-system speech services subject to their privacy terms.
           </p>
           <p>
-            For permission requests or inquiries, contact <a href="mailto:placeholder@example.com">placeholder@example.com</a>.
+            For permission requests or inquiries, contact <a href="mailto:connectaryann.ai@gmail.com">connectaryann.ai@gmail.com</a>.
           </p>
         </div>
       </footer>

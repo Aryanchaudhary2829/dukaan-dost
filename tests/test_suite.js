@@ -1,4 +1,34 @@
 import assert from "node:assert";
+import {
+  analyzeBusinessData,
+  answerBusinessQueryLocally,
+  buildSafeAIContext,
+  sanitizeAIResponse
+} from "../src/utils/aiAssistant.js";
+import { askBusinessAssistant } from "../src/utils/aiService.js";
+import {
+  normalizeIndianPhone,
+  maskPhoneNumber,
+  buildWhatsAppUrl,
+  generateReminderMessage,
+  getPendingReminderCandidates,
+  createReminderRecord,
+  saveReminderHistory,
+  loadReminderHistory,
+  isReminderInCooldown
+} from "../src/utils/reminders.js";
+import {
+  hashPin,
+  verifyPin,
+  isValidPin,
+  createBackupSnapshot,
+  validateBackupPayload,
+  saveAutoBackup,
+  loadBackups,
+  isDuplicateSubmission,
+  sanitizeText,
+  SCHEMA_VERSION
+} from "../src/utils/security.js";
 import { 
   parseIntent, 
   matchExistingCustomer, 
@@ -10,6 +40,7 @@ import {
 import {
   addCustomerToLedger,
   renameCustomerInLedger,
+  updateCustomerPhoneInLedger,
   applyTransactionToLedger,
   deleteTransactionFromLedger,
   editTransactionInLedger,
@@ -548,6 +579,212 @@ runTest("25. Phase 4: CSV export includes headers, customer, type, amount, and c
   assert.strictEqual(lines.length, 4); // header + 3 seed transactions
   assert.ok(csv.includes("Ramesh"));
   assert.ok(csv.includes("Udhar / Credit"));
+});
+
+// Phase 5 Tests: Data Security & Reliability
+await (async () => {
+  try {
+    assert.strictEqual(isValidPin("1234"), true);
+    assert.strictEqual(isValidPin("12"), false);
+    assert.strictEqual(isValidPin("abcd"), false);
+
+    const { salt, hash } = await hashPin("4821");
+    assert.ok(salt && hash);
+    assert.notStrictEqual(hash, "4821");
+    const config = { pinEnabled: true, pinHash: hash, pinSalt: salt };
+    assert.strictEqual(await verifyPin("4821", config), true);
+    assert.strictEqual(await verifyPin("9999", config), false);
+    console.log("✅ [PASS] 26. Phase 5: PIN hashing (PBKDF2 + salt), verification & incorrect PIN rejection");
+    passed++;
+  } catch (err) {
+    console.error("❌ [FAIL] 26. Phase 5: PIN hashing & verification", err.message);
+    failed++;
+  }
+})();
+
+runTest("27. Phase 5: Backup creation, validation & corrupted backup rejection", () => {
+  const mem = new Map();
+  const mockStorage = {
+    getItem: k => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v)
+  };
+  const backups = saveAutoBackup(seedData, { lang: "en-IN" }, "Manual backup", mockStorage);
+  assert.strictEqual(backups.length, 1);
+  assert.strictEqual(backups[0].schemaVersion, SCHEMA_VERSION);
+  assert.strictEqual(loadBackups(mockStorage).length, 1);
+
+  const valid = validateBackupPayload(JSON.stringify(createBackupSnapshot(seedData)));
+  assert.strictEqual(valid.ok, true);
+  assert.strictEqual(valid.payload.data.customers.length, seedData.customers.length);
+
+  assert.strictEqual(validateBackupPayload("{bad json").ok, false);
+  assert.strictEqual(validateBackupPayload({ schemaVersion: 999, data: seedData }).ok, false);
+  assert.strictEqual(validateBackupPayload({ schemaVersion: SCHEMA_VERSION, data: { customers: "bad" } }).ok, false);
+});
+
+runTest("28. Phase 5: Duplicate submission guard & unique transaction IDs", () => {
+  const t1 = applyTransactionToLedger(seedData, { customerName: "Ramesh", amount: 100, type: "credit" });
+  const t2 = applyTransactionToLedger(t1.data, { customerName: "Ramesh", amount: 100, type: "credit" });
+  assert.notStrictEqual(t1.transaction.id, t2.transaction.id);
+
+  const recent = { customerName: "Ramesh", amount: 100, type: "credit", time: Date.now() };
+  assert.strictEqual(isDuplicateSubmission(recent, { customerName: "ramesh", amount: 100, type: "credit" }, 2500), true);
+  assert.strictEqual(isDuplicateSubmission(recent, { customerName: "Ramesh", amount: 200, type: "credit" }, 2500), false);
+  const old = { customerName: "Ramesh", amount: 100, type: "credit", time: Date.now() - 5000 };
+  assert.strictEqual(isDuplicateSubmission(old, { customerName: "Ramesh", amount: 100, type: "credit" }, 2500), false);
+});
+
+runTest("29. Phase 5: Input sanitization strips control chars and extra spaces", () => {
+  assert.strictEqual(sanitizeText("  Ramesh   Bhai\u0000\u0007  "), "Ramesh Bhai");
+});
+
+// Phase 6 Tests: Real AI Business Assistant
+runTest("30. Phase 6: Business intelligence, 30-day overdue, weekly collections & empty ledger", () => {
+  const emptyRes = answerBusinessQueryLocally("Who owes me the most?", { customers: [], transactions: [] });
+  assert.strictEqual(emptyRes.ok, true);
+  assert.ok(emptyRes.answer.toLowerCase().includes("empty"));
+
+  const oldDate = new Date(Date.now() - 40 * 86400000).toISOString();
+  const sample = {
+    customers: [
+      { id: "c1", name: "Ramesh", balance: 1200, phone: "9876543210" },
+      { id: "c2", name: "Mohan", balance: 400, phone: "9123456789" }
+    ],
+    transactions: [
+      { id: "t1", customerId: "c1", customerName: "Ramesh", amount: 1200, type: "credit", date: oldDate },
+      { id: "t2", customerId: "c2", customerName: "Mohan", amount: 400, type: "credit", date: new Date().toISOString() },
+      { id: "t3", customerId: "c2", customerName: "Mohan", amount: 200, type: "payment", date: new Date().toISOString() }
+    ]
+  };
+  const analysis = analyzeBusinessData(sample);
+  assert.strictEqual(analysis.totalOutstanding, 1600);
+  assert.strictEqual(analysis.thisWeek.payments, 200);
+  assert.strictEqual(analysis.overdue30Days.length, 1);
+  assert.strictEqual(analysis.overdue30Days[0].name, "Ramesh");
+
+  const safeCtx = buildSafeAIContext(analysis);
+  assert.strictEqual(JSON.stringify(safeCtx).includes("9876543210"), false);
+});
+
+runTest("31. Phase 6: Gujarati, Hindi, English, mixed-language & ambiguous customer queries", () => {
+  const gu = answerBusinessQueryLocally("આ અઠવાડિયે કેટલી ચુકવણી મળી?", seedData);
+  assert.strictEqual(gu.lang, "gu-IN");
+  assert.ok(gu.answer.length > 10);
+
+  const hi = answerBusinessQueryLocally("मुझे सबसे ज्यादा उधार किसने देना है?", seedData);
+  assert.strictEqual(hi.lang, "hi-IN");
+  assert.ok(hi.answer.includes("Ramesh"));
+
+  const en = answerBusinessQueryLocally("What is Ramesh's balance?", seedData);
+  assert.strictEqual(en.lang, "en-IN");
+  assert.ok(en.answer.includes("1,250"));
+
+  const ambigData = {
+    customers: [
+      { id: "a1", name: "Rahul Patel", balance: 500 },
+      { id: "a2", name: "Rahul Shah", balance: 300 }
+    ],
+    transactions: []
+  };
+  const ambig = answerBusinessQueryLocally("What is Rahul's balance?", ambigData);
+  assert.strictEqual(ambig.intent, "ambiguous_customer");
+});
+
+await (async () => {
+  try {
+    // Local-only mode & missing API fallback
+    const localRes = await askBusinessAssistant({
+      question: "Who owes me the most?",
+      data: seedData,
+      localOnlyMode: true,
+      aiConsentGranted: false
+    });
+    assert.strictEqual(localRes.aiUsed, false);
+    assert.ok(localRes.answer.includes("Ramesh"));
+
+    const unavailableRes = await askBusinessAssistant({
+      question: "Who owes me the most?",
+      data: seedData,
+      localOnlyMode: false,
+      aiConsentGranted: true,
+      fetchImpl: async () => ({ ok: false, status: 503 })
+    });
+    assert.strictEqual(unavailableRes.aiUsed, false);
+    assert.ok(unavailableRes.fallbackReason.toLowerCase().includes("unavailable"));
+
+    assert.strictEqual(sanitizeAIResponse("<script>alert(1)</script>Hello\u0000"), "alert(1)Hello");
+    console.log("✅ [PASS] 32. Phase 6: AI fallback, consent check & response sanitization");
+    passed++;
+  } catch (err) {
+    console.error("❌ [FAIL] 32. Phase 6: AI fallback, consent check & response sanitization", err.message);
+    failed++;
+  }
+})();
+
+// Phase 7 Tests: WhatsApp & Payment Reminder System
+runTest("33. Phase 7: Indian phone normalization, validation & WhatsApp URL encoding", () => {
+  assert.deepStrictEqual(normalizeIndianPhone("9876543210"), { ok: true, phone: "919876543210", error: "" });
+  assert.deepStrictEqual(normalizeIndianPhone("+91 98765-43210"), { ok: true, phone: "919876543210", error: "" });
+  assert.deepStrictEqual(normalizeIndianPhone("09876543210"), { ok: true, phone: "919876543210", error: "" });
+  assert.strictEqual(normalizeIndianPhone("").ok, false);
+  assert.strictEqual(normalizeIndianPhone("12345").ok, false);
+
+  const urlRes = buildWhatsAppUrl("9876543210", "Hello Ramesh ji, ₹500 pending");
+  assert.strictEqual(urlRes.ok, true);
+  assert.ok(urlRes.url.startsWith("https://wa.me/919876543210?text="));
+  assert.ok(urlRes.url.includes(encodeURIComponent("Hello Ramesh ji, ₹500 pending")));
+  assert.strictEqual(buildWhatsAppUrl("", "Hello").ok, false);
+});
+
+runTest("34. Phase 7: Multilingual reminder generation, pending candidates & cooldown", () => {
+  const enMsg = generateReminderMessage({ customerName: "Rahul", amount: 2500, lang: "en-IN", tone: "polite" });
+  const hiMsg = generateReminderMessage({ customerName: "राहुल", amount: 2500, lang: "hi-IN", tone: "polite" });
+  const guMsg = generateReminderMessage({ customerName: "રાહુલ", amount: 2500, lang: "gu-IN", tone: "polite" });
+  assert.ok(enMsg.includes("Rahul") && enMsg.includes("₹2,500"));
+  assert.ok(hiMsg.includes("राहुल") && hiMsg.includes("₹2,500"));
+  assert.ok(guMsg.includes("રાહુલ") && guMsg.includes("₹2,500"));
+
+  const pending = getPendingReminderCandidates(seedData);
+  assert.strictEqual(pending.length, 2); // Ramesh (1250) and Mohan (700), Priya is 0
+  assert.strictEqual(pending[0].name, "Ramesh");
+
+  const mem = new Map();
+  const mockStorage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  const rec = createReminderRecord({ customerId: "c1", customerName: "Ramesh", amount: 1250, message: enMsg, lang: "en-IN", status: "WhatsApp opened" });
+  saveReminderHistory([rec], mockStorage);
+  const loaded = loadReminderHistory(mockStorage);
+  assert.strictEqual(loaded.length, 1);
+  assert.strictEqual(loaded[0].status, "WhatsApp opened");
+  assert.strictEqual(isReminderInCooldown(loaded, "c1", 24), true);
+  assert.strictEqual(isReminderInCooldown(loaded, "c2", 24), false);
+});
+
+runTest("35. Phase 7: Voice reminder commands prepare draft without auto-sending", () => {
+  const listIntent = parseIntent("Show customers who owe me money", seedData.customers);
+  assert.strictEqual(listIntent.kind, "reminder_list");
+
+  const prepIntent = parseIntent("Create a payment reminder for Ramesh", seedData.customers);
+  assert.strictEqual(prepIntent.kind, "reminder_prepare");
+  assert.strictEqual(prepIntent.name, "Ramesh");
+});
+
+runTest("36. Phase 7 UI: Customer mobile number update, masking & duplicate country code prevention", () => {
+  assert.strictEqual(maskPhoneNumber("9876501904"), "••••• 1904");
+  assert.strictEqual(maskPhoneNumber("Not added"), "No phone");
+  assert.strictEqual(maskPhoneNumber(""), "No phone");
+
+  const updated = updateCustomerPhoneInLedger(seedData, "c1", "+91 98765 01904");
+  assert.strictEqual(updated.ok, true);
+  assert.strictEqual(updated.phone, "9876501904");
+  assert.strictEqual(updated.data.customers.find(c => c.id === "c1").balance, 1250);
+  assert.strictEqual(updated.data.transactions.length, seedData.transactions.length);
+
+  const waUrl = buildWhatsAppUrl(updated.phone, "Hello Ramesh ji");
+  assert.strictEqual(waUrl.ok, true);
+  assert.ok(waUrl.url.startsWith("https://wa.me/919876501904?text="));
+
+  const badUpdate = updateCustomerPhoneInLedger(seedData, "c1", "12345");
+  assert.strictEqual(badUpdate.ok, false);
 });
 
 console.log("\n==========================================");

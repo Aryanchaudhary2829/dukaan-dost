@@ -154,6 +154,13 @@ export function parseIntent(raw, existingCustomers = []) {
   if (/(today'?s? (?:business )?report|aajno hisab|aaj ka hisab|આજનો હિસાબ|આજનો રિપોર્ટ|आज का हिसाब|आज की रिपोर्ट)/i.test(s)) {
     return { kind: "report", reportType: "today_report" };
   }
+  if (/(show customers who owe|customers.*owe me|જે ગ્રાહકોના પૈસા બાકી|जिन ग्राहकों का पैसा बाकी)/i.test(s)) {
+    return { kind: "reminder_list" };
+  }
+  if (/(payment reminder|whatsapp reminder|પેમેન્ટ રિમાઇન્ડર|રિમાઇન્ડર બનાવો|पेमेंट रिमाइंडर|रिमाइंडर बनाओ)/i.test(s)) {
+    const matched = matchExistingCustomer(raw, existingCustomers);
+    return { kind: "reminder_prepare", name: matched ? matched.name : null, customer: matched || null };
+  }
 
   const hasCreditKeyword = /(udhaar|udhar|ઉધાર|उधार|credit)/i.test(s);
   const isPayment =

@@ -1,8 +1,10 @@
 import { matchExistingCustomer, safeId } from "./parser.js";
+import { generateUniqueTxId, sanitizeText } from "./security.js";
+import { normalizeIndianPhone } from "./reminders.js";
 
 export function addCustomerToLedger(data, rawName, rawPhone = "") {
-  const name = (rawName || "").trim();
-  const phone = (rawPhone || "").trim() || "Not added";
+  const name = sanitizeText(rawName || "", 80);
+  const phone = sanitizeText(rawPhone || "", 30) || "Not added";
   if (!name) {
     return { ok: false, error: "Customer name cannot be empty." };
   }
@@ -62,8 +64,30 @@ export function renameCustomerInLedger(data, customerId, rawNewName) {
   };
 }
 
+export function updateCustomerPhoneInLedger(data, customerId, rawPhone) {
+  const target = data.customers.find(c => c.id === customerId);
+  if (!target) {
+    return { ok: false, error: "Customer not found." };
+  }
+  const check = normalizeIndianPhone(rawPhone);
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+  const local10 = check.phone.slice(2);
+  return {
+    ok: true,
+    phone: local10,
+    data: {
+      ...data,
+      customers: data.customers.map(c =>
+        c.id === customerId ? { ...c, phone: local10 } : c
+      )
+    }
+  };
+}
+
 export function applyTransactionToLedger(data, { customerName, amount, type, note, date }) {
-  const name = (customerName || "").trim();
+  const name = sanitizeText(customerName || "", 80);
   const numAmount = Number(amount);
   if (!name || !Number.isFinite(numAmount) || numAmount <= 0) {
     return { ok: false, error: "Please provide a valid customer name and positive amount." };
@@ -81,9 +105,9 @@ export function applyTransactionToLedger(data, { customerName, amount, type, not
     ? { ...existing, balance: Math.max(0, existing.balance + signed) }
     : { id: safeId("c"), name, balance: Math.max(0, signed), phone: "Not added" };
 
-  const cleanNote = (note || "").trim();
+  const cleanNote = sanitizeText(note || "", 120);
   const transaction = {
-    id: safeId("t"),
+    id: generateUniqueTxId(),
     customerId: targetCustomer.id,
     customerName: targetCustomer.name,
     amount: numAmount,

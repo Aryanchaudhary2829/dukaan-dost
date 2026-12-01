@@ -1,9 +1,36 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Mic, MicOff, Volume2, VolumeX, Wallet, Users, Clock3, Check, X, RotateCcw, Plus, Search, Sparkles, ShieldCheck, ArrowUpRight, CircleHelp, Store, Trash2, Pencil, ArrowDownLeft, ChevronRight, SlidersHorizontal, Download, BarChart3 } from "lucide-react";
+import { Mic, MicOff, Volume2, VolumeX, Wallet, Users, Clock3, Check, X, RotateCcw, Plus, Search, Sparkles, ShieldCheck, ArrowUpRight, CircleHelp, Store, Trash2, Pencil, ArrowDownLeft, ChevronRight, SlidersHorizontal, Download, BarChart3, Lock, Upload, FileText, AlertTriangle, MessageSquare, Send, Bell, Copy, ExternalLink } from "lucide-react";
 import { parseIntent, matchExistingCustomer } from "./utils/parser.js";
+import { askBusinessAssistant, loadAIPrefs, saveAIPrefs } from "./utils/aiService.js";
+import {
+  buildWhatsAppUrl,
+  normalizeIndianPhone,
+  maskPhoneNumber,
+  generateReminderMessage,
+  getPendingReminderCandidates,
+  loadReminderHistory,
+  saveReminderHistory,
+  createReminderRecord,
+  isReminderInCooldown,
+  DEFAULT_COOLDOWN_HOURS
+} from "./utils/reminders.js";
+import {
+  loadSecurityConfig,
+  saveSecurityConfig,
+  hashPin,
+  verifyPin,
+  isValidPin,
+  loadBackups,
+  saveAutoBackup,
+  createBackupSnapshot,
+  validateBackupPayload,
+  isDuplicateSubmission,
+  SCHEMA_VERSION
+} from "./utils/security.js";
 import {
   addCustomerToLedger,
   renameCustomerInLedger,
+  updateCustomerPhoneInLedger,
   applyTransactionToLedger,
   deleteTransactionFromLedger,
   editTransactionInLedger,
@@ -80,8 +107,49 @@ export default function App() {
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
 
+  // Phase 5: Security, PIN Lock, Backup & Privacy state
+  const [securityConfig, setSecurityConfig] = useState(loadSecurityConfig);
+  const [isLocked, setIsLocked] = useState(() => loadSecurityConfig().pinEnabled);
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState("");
+  const [showSecurityModal, setShowSecurityModal] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [backups, setBackups] = useState(loadBackups);
+  const [pendingDeleteTx, setPendingDeleteTx] = useState(null);
+  const [pendingRestore, setPendingRestore] = useState(null);
+  const [restoreError, setRestoreError] = useState("");
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [resetPinInput, setResetPinInput] = useState("");
+  const [resetPinError, setResetPinError] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const [currentPinInput, setCurrentPinInput] = useState("");
+  const [pinStatusMsg, setPinStatusMsg] = useState("");
+
+  // Phase 6: Real AI Business Assistant state (session-only chat history)
+  const [aiPrefs, setAiPrefs] = useState(loadAIPrefs);
+  const [aiMessages, setAiMessages] = useState([]);
+  const [aiInput, setAiInput] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiListening, setAiListening] = useState(false);
+
+  // Phase 7: WhatsApp & Payment Reminder state
+  const [reminderHistory, setReminderHistory] = useState(loadReminderHistory);
+  const [reminderSearch, setReminderSearch] = useState("");
+  const [reminderDaysFilter, setReminderDaysFilter] = useState("all");
+  const [reminderCustomerId, setReminderCustomerId] = useState(null);
+  const [reminderLang, setReminderLang] = useState(() => loadVoiceSettings().lang || "en-IN");
+  const [reminderTone, setReminderTone] = useState("polite");
+  const [reminderDraft, setReminderDraft] = useState("");
+  const [pendingWhatsAppApproval, setPendingWhatsAppApproval] = useState(null);
+  const [reminderError, setReminderError] = useState("");
+  const [reminderPhoneInput, setReminderPhoneInput] = useState("");
+  const [reminderPhoneSavedMsg, setReminderPhoneSavedMsg] = useState("");
+
   const recognitionRef = useRef(null);
   const isSubmittingRef = useRef(false);
+  const lastSubmittedRef = useRef(null);
+  const hasMountedRef = useRef(false);
   const dataRef = useRef(data);
   const handleCommandRef = useRef(null);
   const voiceSettingsRef = useRef(voiceSettings);
@@ -93,7 +161,48 @@ export default function App() {
   useEffect(() => {
     dataRef.current = data;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    if (hasMountedRef.current) {
+      setBackups(saveAutoBackup(data, voiceSettingsRef.current, "Auto backup"));
+    } else {
+      hasMountedRef.current = true;
+    }
   }, [data]);
+
+  useEffect(() => {
+    saveSecurityConfig(securityConfig);
+  }, [securityConfig]);
+
+  useEffect(() => {
+    saveAIPrefs(aiPrefs);
+  }, [aiPrefs]);
+
+  useEffect(() => {
+    saveReminderHistory(reminderHistory);
+  }, [reminderHistory]);
+
+  useEffect(() => {
+    if (!securityConfig.pinEnabled || !securityConfig.autoLockMinutes || isLocked) return;
+    const timeoutMs = securityConfig.autoLockMinutes * 60 * 1000;
+    let timer = setTimeout(() => {
+      setIsLocked(true);
+      setPinInput("");
+      setPinError("");
+    }, timeoutMs);
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        setIsLocked(true);
+        setPinInput("");
+        setPinError("");
+      }, timeoutMs);
+    };
+    const events = ["mousedown", "keydown", "touchstart"];
+    events.forEach(ev => window.addEventListener(ev, resetTimer, { passive: true }));
+    return () => {
+      clearTimeout(timer);
+      events.forEach(ev => window.removeEventListener(ev, resetTimer));
+    };
+  }, [securityConfig.pinEnabled, securityConfig.autoLockMinutes, isLocked]);
 
   useEffect(() => {
     voiceSettingsRef.current = voiceSettings;
@@ -299,6 +408,42 @@ export default function App() {
       speak(reply, activeLang);
       return;
     }
+    if (intent.kind === "reminder_list") {
+      const pendingList = getPendingReminderCandidates(currentData);
+      const reply = pendingList.length
+        ? `${pendingList.length} customer(s) have pending payments. Top: ${pendingList[0].name} (${money(pendingList[0].balance)}).`
+        : "No customers have pending payments right now.";
+      setNotice(reply);
+      speak(reply, activeLang);
+      return;
+    }
+
+    if (intent.kind === "reminder_prepare") {
+      const target = intent.customer || (intent.name ? matchExistingCustomer(intent.name, currentData.customers) : null);
+      if (!target || Number(target.balance || 0) <= 0) {
+        const msg = target
+          ? `${target.name} has no pending balance.`
+          : "Please select a customer with a pending balance in Payment Reminders.";
+        setNotice(msg);
+        speak(msg, activeLang);
+        return;
+      }
+      const draft = generateReminderMessage({
+        customerName: target.name,
+        amount: target.balance,
+        lang: activeLang,
+        tone: reminderTone
+      });
+      setReminderCustomerId(target.id);
+      setReminderLang(activeLang);
+      setReminderDraft(draft);
+      setReminderError("");
+      const msg = `Prepared a payment reminder for ${target.name} (${money(target.balance)}). Please review and approve before opening WhatsApp.`;
+      setNotice(msg);
+      speak(msg, activeLang);
+      return;
+    }
+
     if (intent.kind === "report") {
       const currentData = dataRef.current;
       if (intent.reportType === "today_report") {
@@ -403,6 +548,12 @@ export default function App() {
       return;
     }
 
+    if (isDuplicateSubmission(lastSubmittedRef.current, { customerName: name, amount, type: pending.kind })) {
+      setPending(null);
+      setNotice("Duplicate submission prevented. Wait a moment before recording an identical transaction.");
+      return;
+    }
+
     isSubmittingRef.current = true;
     const result = applyTransactionToLedger(dataRef.current, {
       customerName: name,
@@ -418,6 +569,12 @@ export default function App() {
     }
 
     const activeLang = voiceSettingsRef.current.lang;
+    lastSubmittedRef.current = {
+      customerName: result.customer.name,
+      amount,
+      type: result.transaction.type,
+      time: Date.now()
+    };
     setData(result.data);
     setLastAction({ transaction: result.transaction, isNewCustomer: result.isNewCustomer });
     setNotice(`${result.transaction.type === "payment" ? "Payment recorded" : "Credit recorded"} for ${result.customer.name}: ${money(amount)}.`);
@@ -445,6 +602,12 @@ export default function App() {
     }
 
     const activeLang = voiceSettingsRef.current.lang;
+    lastSubmittedRef.current = {
+      customerName: result.customer.name,
+      amount,
+      type: result.transaction.type,
+      time: Date.now()
+    };
     setData(result.data);
     setLastAction(null);
     setPending(null);
@@ -512,8 +675,14 @@ export default function App() {
   }
 
   function handleDeleteTransaction(tx) {
-    if (!confirm(`Delete ${tx.type === "payment" ? "payment" : "credit"} of ${money(tx.amount)} for ${tx.customerName}?`)) return;
+    setPendingDeleteTx(tx);
+  }
+
+  function confirmDeleteTransaction() {
+    if (!pendingDeleteTx) return;
+    const tx = pendingDeleteTx;
     const result = deleteTransactionFromLedger(dataRef.current, tx.id);
+    setPendingDeleteTx(null);
     if (!result.ok) {
       setNotice(result.error);
       return;
@@ -521,6 +690,321 @@ export default function App() {
     setData(result.data);
     if (lastAction?.transaction?.id === tx.id) setLastAction(null);
     setNotice(`Transaction deleted and ${tx.customerName}'s balance updated.`);
+  }
+
+  async function handleUnlockApp(e) {
+    e.preventDefault();
+    const ok = await verifyPin(pinInput, securityConfig);
+    if (!ok) {
+      setPinError("Incorrect PIN. Please try again.");
+      setPinInput("");
+      return;
+    }
+    setIsLocked(false);
+    setPinInput("");
+    setPinError("");
+  }
+
+  async function handleSavePin(e) {
+    e.preventDefault();
+    setPinStatusMsg("");
+    if (securityConfig.pinEnabled) {
+      const currentOk = await verifyPin(currentPinInput, securityConfig);
+      if (!currentOk) {
+        setPinStatusMsg("Current PIN is incorrect.");
+        return;
+      }
+    }
+    if (!isValidPin(newPin)) {
+      setPinStatusMsg("PIN must be 4 to 6 digits.");
+      return;
+    }
+    if (newPin !== confirmPin) {
+      setPinStatusMsg("PINs do not match.");
+      return;
+    }
+    try {
+      const { salt, hash } = await hashPin(newPin);
+      setSecurityConfig(prev => ({ ...prev, pinEnabled: true, pinHash: hash, pinSalt: salt }));
+      setNewPin("");
+      setConfirmPin("");
+      setCurrentPinInput("");
+      setPinStatusMsg("PIN lock enabled and saved securely.");
+    } catch {
+      setPinStatusMsg("Could not set PIN in this browser.");
+    }
+  }
+
+  async function handleDisablePin() {
+    setPinStatusMsg("");
+    if (securityConfig.pinEnabled) {
+      const currentOk = await verifyPin(currentPinInput, securityConfig);
+      if (!currentOk) {
+        setPinStatusMsg("Enter your current PIN to disable PIN lock.");
+        return;
+      }
+    }
+    setSecurityConfig(prev => ({ ...prev, pinEnabled: false, pinHash: "", pinSalt: "" }));
+    setCurrentPinInput("");
+    setNewPin("");
+    setConfirmPin("");
+    setPinStatusMsg("PIN lock disabled.");
+  }
+
+  function handleBackupNow() {
+    const next = saveAutoBackup(dataRef.current, voiceSettingsRef.current, "Manual backup");
+    setBackups(next);
+    setNotice("Local backup snapshot created.");
+  }
+
+  function handleExportJSON() {
+    const snapshot = createBackupSnapshot(dataRef.current, voiceSettingsRef.current, "Manual JSON export");
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `dukaan-dost-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setNotice("Complete JSON backup exported.");
+  }
+
+  function handleBackupFileChange(e) {
+    setRestoreError("");
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = validateBackupPayload(String(reader.result || ""));
+      if (!result.ok) {
+        setRestoreError(result.error);
+        return;
+      }
+      setPendingRestore(result.payload);
+    };
+    reader.onerror = () => setRestoreError("Could not read the selected backup file.");
+    reader.readAsText(file);
+    e.target.value = "";
+  }
+
+  function confirmRestoreBackup() {
+    if (!pendingRestore) return;
+    setData(pendingRestore.data);
+    if (pendingRestore.voiceSettings) {
+      setVoiceSettings(pendingRestore.voiceSettings);
+    }
+    setSelectedCustomerId(null);
+    setPending(null);
+    setLastAction(null);
+    setPendingRestore(null);
+    setShowSecurityModal(false);
+    setNotice("Backup restored successfully.");
+  }
+
+  async function handleConfirmResetAllData(e) {
+    e.preventDefault();
+    setResetPinError("");
+    if (securityConfig.pinEnabled) {
+      const ok = await verifyPin(resetPinInput, securityConfig);
+      if (!ok) {
+        setResetPinError("Incorrect PIN. Account reset cancelled.");
+        return;
+      }
+    }
+    const emptyData = { customers: [], transactions: [] };
+    setData(emptyData);
+    setSelectedCustomerId(null);
+    setPending(null);
+    setLastAction(null);
+    setResetPinInput("");
+    setShowResetConfirm(false);
+    setShowSecurityModal(false);
+    setNotice("All customer and transaction data has been reset.");
+  }
+
+  async function handleAskAI(questionText) {
+    const q = String(questionText ?? aiInput).trim();
+    if (!q || aiLoading || isLocked) return;
+    setAiInput("");
+    setAiMessages(prev => [...prev, { role: "user", text: q }]);
+    setAiLoading(true);
+    try {
+      const result = await askBusinessAssistant({
+        question: q,
+        data: dataRef.current,
+        lang: voiceSettingsRef.current.lang,
+        localOnlyMode: aiPrefs.localOnlyMode,
+        aiConsentGranted: aiPrefs.aiConsentGranted
+      });
+      setAiMessages(prev => [
+        ...prev,
+        {
+          role: "assistant",
+          text: result.answer,
+          source: result.source,
+          highlights: result.highlights || [],
+          insights: result.insights || [],
+          fallbackReason: result.aiUsed ? "" : result.fallbackReason
+        }
+      ]);
+      speak(result.answer, result.lang || voiceSettingsRef.current.lang);
+    } catch {
+      setAiMessages(prev => [
+        ...prev,
+        { role: "assistant", text: "Sorry, I could not process that question right now. Please try again.", source: "local", highlights: [], insights: [] }
+      ]);
+    } finally {
+      setAiLoading(false);
+    }
+  }
+
+  function startAIVoiceInput() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      setNotice("Speech recognition is not supported in this browser.");
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.lang = voiceSettingsRef.current.lang;
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      setAiListening(true);
+      rec.onresult = ev => {
+        const transcript = ev.results?.[0]?.[0]?.transcript || "";
+        setAiListening(false);
+        if (transcript.trim()) handleAskAI(transcript.trim());
+      };
+      rec.onerror = () => setAiListening(false);
+      rec.onend = () => setAiListening(false);
+      rec.start();
+    } catch {
+      setAiListening(false);
+    }
+  }
+
+  const pendingReminderCandidates = useMemo(() => {
+    return getPendingReminderCandidates(data).filter(c => {
+      const matchesSearch = !reminderSearch.trim() || c.name.toLowerCase().includes(reminderSearch.trim().toLowerCase());
+      const days = c.daysSinceLastPayment;
+      const matchesDays =
+        reminderDaysFilter === "all" ||
+        (days !== null && days >= Number(reminderDaysFilter));
+      return matchesSearch && matchesDays;
+    });
+  }, [data, reminderSearch, reminderDaysFilter]);
+
+  const selectedReminderCustomer = useMemo(
+    () => data.customers.find(c => c.id === reminderCustomerId) || null,
+    [data.customers, reminderCustomerId]
+  );
+
+  function selectReminderCustomer(cust) {
+    setReminderCustomerId(cust.id);
+    setReminderError("");
+    setReminderPhoneSavedMsg("");
+    const rawPhone = cust.phone && cust.phone !== "Not added" && !cust.phone.includes("•") ? cust.phone : "";
+    setReminderPhoneInput(rawPhone);
+    setReminderDraft(
+      generateReminderMessage({
+        customerName: cust.name,
+        amount: cust.balance,
+        lang: reminderLang,
+        tone: reminderTone
+      })
+    );
+  }
+
+  const reminderPhoneCheck = useMemo(
+    () => normalizeIndianPhone(reminderPhoneInput),
+    [reminderPhoneInput]
+  );
+
+  function handleSaveReminderPhone() {
+    if (!selectedReminderCustomer) return;
+    setReminderPhoneSavedMsg("");
+    const result = updateCustomerPhoneInLedger(dataRef.current, selectedReminderCustomer.id, reminderPhoneInput);
+    if (!result.ok) {
+      setReminderError(result.error);
+      return;
+    }
+    setData(result.data);
+    setReminderPhoneInput(result.phone);
+    setReminderError("");
+    setReminderPhoneSavedMsg("Mobile number saved to customer profile.");
+  }
+
+  function updateReminderTemplate(nextLang, nextTone) {
+    setReminderLang(nextLang);
+    setReminderTone(nextTone);
+    if (selectedReminderCustomer) {
+      setReminderDraft(
+        generateReminderMessage({
+          customerName: selectedReminderCustomer.name,
+          amount: selectedReminderCustomer.balance,
+          lang: nextLang,
+          tone: nextTone
+        })
+      );
+    }
+  }
+
+  async function handleCopyReminder() {
+    if (!selectedReminderCustomer || !reminderDraft.trim()) return;
+    setReminderError("");
+    try {
+      await navigator.clipboard?.writeText(reminderDraft);
+    } catch {
+      // Clipboard fallback ignored if restricted
+    }
+    const rec = createReminderRecord({
+      customerId: selectedReminderCustomer.id,
+      customerName: selectedReminderCustomer.name,
+      amount: selectedReminderCustomer.balance,
+      message: reminderDraft,
+      lang: reminderLang,
+      channel: "clipboard",
+      status: "Message copied"
+    });
+    setReminderHistory(prev => [rec, ...prev]);
+    setNotice(`Reminder message copied for ${selectedReminderCustomer.name}.`);
+  }
+
+  function handleRequestWhatsAppApproval() {
+    if (!selectedReminderCustomer) return;
+    setReminderError("");
+    const urlCheck = buildWhatsAppUrl(reminderPhoneInput, reminderDraft);
+    if (!urlCheck.ok) {
+      setReminderError(urlCheck.error);
+      return;
+    }
+    setPendingWhatsAppApproval({
+      customer: selectedReminderCustomer,
+      message: reminderDraft,
+      lang: reminderLang,
+      url: urlCheck.url,
+      phone: urlCheck.phone
+    });
+  }
+
+  function confirmOpenWhatsApp() {
+    if (!pendingWhatsAppApproval) return;
+    const { customer, message, lang: remLang, url } = pendingWhatsAppApproval;
+    window.open(url, "_blank", "noopener,noreferrer");
+    const rec = createReminderRecord({
+      customerId: customer.id,
+      customerName: customer.name,
+      amount: customer.balance,
+      message,
+      lang: remLang,
+      channel: "whatsapp",
+      status: "WhatsApp opened"
+    });
+    setReminderHistory(prev => [rec, ...prev]);
+    setPendingWhatsAppApproval(null);
+    setNotice(`WhatsApp opened for ${customer.name}. Please press Send in WhatsApp to complete.`);
   }
 
   function startEditTransaction(tx) {
@@ -603,10 +1087,49 @@ export default function App() {
         ? "Microphone issue — tap to retry"
         : "Tap the microphone to speak";
 
+  if (isLocked) {
+    return (
+      <div className="app-shell lock-shell">
+        <div className="lock-card" role="dialog" aria-modal="true" aria-label="Unlock Dukaan Dost">
+          <div className="brand-mark" style={{ margin: "0 auto 14px" }}><Lock size={22}/></div>
+          <h2>Dukaan Dost Locked</h2>
+          <p>Enter your 4–6 digit PIN to access customer records.</p>
+          <form onSubmit={handleUnlockApp} className="lock-form">
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={6}
+              value={pinInput}
+              onChange={e => { setPinInput(e.target.value.replace(/\D/g, "")); setPinError(""); }}
+              placeholder="Enter PIN"
+              aria-label="Enter PIN"
+              autoFocus
+            />
+            {pinError && <p className="lock-error">{pinError}</p>}
+            <button type="submit" className="primary-btn" style={{ width: "100%", justifyContent: "center" }}>
+              Unlock
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><div className="brand-mark"><Store size={21}/></div><div><b>Dukaan Dost</b><span>Your shop, your voice</span></div></div>
-      <div className="top-actions"><span className="privacy"><ShieldCheck size={14}/> Saved on this device</span><select value={lang} onChange={e=>setVoiceSettings(s=>({...s, lang: e.target.value, voiceURI: ""}))} aria-label="Voice language"><option value="gu-IN">ગુજરાતી</option><option value="hi-IN">हिन्दी</option><option value="en-IN">English</option></select></div>
+      <div className="top-actions">
+        <span className="privacy"><ShieldCheck size={14}/> Saved on this device</span>
+        <button type="button" className="top-sec-btn" onClick={() => { setPinStatusMsg(""); setRestoreError(""); setShowSecurityModal(true); }}>
+          <ShieldCheck size={14}/> Security
+        </button>
+        {securityConfig.pinEnabled && (
+          <button type="button" className="top-sec-btn" onClick={() => { setIsLocked(true); setPinInput(""); setPinError(""); }} aria-label="Lock app">
+            <Lock size={14}/> Lock
+          </button>
+        )}
+        <select value={lang} onChange={e=>setVoiceSettings(s=>({...s, lang: e.target.value, voiceURI: ""}))} aria-label="Voice language"><option value="gu-IN">ગુજરાતી</option><option value="hi-IN">हिन्दी</option><option value="en-IN">English</option></select>
+      </div>
     </header>
     <main>
       <section className="welcome"><div><p className="eyebrow">VOICE-FIRST SHOP ASSISTANT</p><h1>Namaste, shopkeeper <span>✦</span></h1><p>Manage customer credit with a simple conversation.</p></div><div className="date-pill"><span className="live-dot"/> SHOP MODE · READY</div></section>
@@ -944,10 +1467,280 @@ export default function App() {
           </div>
         </div>
       </section>
+
+      <section className="panel ai-panel" aria-label="AI Business Assistant">
+        <div className="panel-heading">
+          <div>
+            <p className="eyebrow">AI BUSINESS ASSISTANT</p>
+            <h2><MessageSquare size={16} style={{ verticalAlign: "-2px", marginRight: 6 }}/>Ask About Your Business</h2>
+          </div>
+          <div className="ai-header-actions">
+            <span className={`ai-mode-badge ${!aiPrefs.localOnlyMode && aiPrefs.aiConsentGranted ? "is-external" : ""}`}>
+              {!aiPrefs.localOnlyMode && aiPrefs.aiConsentGranted ? "External AI Enabled" : "Local-Only Mode"}
+            </span>
+            {aiMessages.length > 0 && (
+              <button type="button" className="icon-btn" onClick={() => setAiMessages([])}>Clear</button>
+            )}
+          </div>
+        </div>
+
+        <div className="ai-consent-bar">
+          <label className="ai-consent-toggle">
+            <input
+              type="checkbox"
+              checked={!aiPrefs.localOnlyMode && aiPrefs.aiConsentGranted}
+              onChange={e => {
+                if (e.target.checked) {
+                  setAiPrefs({ localOnlyMode: false, aiConsentGranted: true });
+                } else {
+                  setAiPrefs({ localOnlyMode: true, aiConsentGranted: false });
+                }
+              }}
+            />
+            <span>Allow external AI summaries (sends only aggregated totals &amp; first names, never phone numbers)</span>
+          </label>
+        </div>
+
+        <div className="ai-suggestions" role="group" aria-label="Suggested business questions">
+          {[
+            "Who owes me the most money?",
+            "How much payment did I receive this week?",
+            "Which customers haven't paid for 30 days?",
+            "Give me a summary of today's business.",
+            "આ અઠવાડિયે કેટલી ચુકવણી મળી?",
+            "मुझे सबसे ज्यादा उधार किसने देना है?"
+          ].map(q => (
+            <button key={q} type="button" className="filter-pill" onClick={() => handleAskAI(q)} disabled={aiLoading}>
+              {q}
+            </button>
+          ))}
+        </div>
+
+        <div className="ai-chat-box" aria-live="polite">
+          {aiMessages.length === 0 ? (
+            <p className="empty" style={{ padding: "14px 0" }}>
+              Ask any question in English, Hindi, or Gujarati about your customers, collections, or overdue balances.
+            </p>
+          ) : (
+            aiMessages.map((msg, idx) => (
+              <div key={idx} className={`ai-msg ${msg.role === "user" ? "is-user" : "is-assistant"}`}>
+                <div className="ai-msg-bubble">
+                  <p>{msg.text}</p>
+                  {msg.highlights && msg.highlights.length > 0 && (
+                    <div className="ai-highlights">
+                      {msg.highlights.map((h, i) => (
+                        <span key={i} className="ai-highlight-chip">{h.label}: <b>{h.value}</b></span>
+                      ))}
+                    </div>
+                  )}
+                  {msg.insights && msg.insights.length > 0 && (
+                    <div className="ai-insight-mini">
+                      <b>Factual Insight:</b> {msg.insights[0].whatHappened} <em>({msg.insights[0].supportingData})</em> — <b>Next:</b> {msg.insights[0].suggestedAction}
+                    </div>
+                  )}
+                  {msg.fallbackReason && msg.role === "assistant" && !aiPrefs.localOnlyMode && (
+                    <small className="ai-fallback-note">{msg.fallbackReason}</small>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+          {aiLoading && <p className="ai-loading">Analyzing your ledger...</p>}
+        </div>
+
+        <form className="manual-form" onSubmit={e => { e.preventDefault(); handleAskAI(); }}>
+          <input
+            type="text"
+            value={aiInput}
+            onChange={e => setAiInput(e.target.value)}
+            placeholder="Ask: Who owes me the most? / આજનો હિસાબ?"
+            aria-label="Ask AI Business Assistant"
+          />
+          <button type="button" className="icon-btn" onClick={startAIVoiceInput} disabled={aiListening || aiLoading} aria-label="Speak business question">
+            {aiListening ? <MicOff size={15}/> : <Mic size={15}/>}
+          </button>
+          <button type="submit" disabled={aiLoading || !aiInput.trim()}>
+            <Send size={13} style={{ verticalAlign: "-2px", marginRight: 4 }}/>Ask
+          </button>
+        </form>
+      </section>
+
+      <section className="panel reminders-panel" aria-label="Payment Reminders">
+        <div className="panel-heading">
+          <div>
+            <p className="eyebrow">PAYMENT REMINDERS</p>
+            <h2><Bell size={16} style={{ verticalAlign: "-2px", marginRight: 6 }}/>WhatsApp &amp; Payment Reminders</h2>
+          </div>
+          <span className="count-pill">{pendingReminderCandidates.length} pending</span>
+        </div>
+
+        <div className="reminder-controls">
+          <div className="searchbox" style={{ margin: 0, flex: 1 }}>
+            <Search size={14}/>
+            <input
+              type="text"
+              value={reminderSearch}
+              onChange={e => setReminderSearch(e.target.value)}
+              placeholder="Search pending customers..."
+              aria-label="Search pending customers"
+            />
+          </div>
+          <div className="report-filters" style={{ marginTop: 0 }}>
+            {[
+              { id: "all", label: "All" },
+              { id: "7", label: "7+ days" },
+              { id: "15", label: "15+ days" },
+              { id: "30", label: "30+ days" }
+            ].map(f => (
+              <button
+                key={f.id}
+                type="button"
+                className={`filter-pill ${reminderDaysFilter === f.id ? "is-active" : ""}`}
+                onClick={() => setReminderDaysFilter(f.id)}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {pendingReminderCandidates.length === 0 ? (
+          <p className="empty">No pending payments match the current filter.</p>
+        ) : (
+          <div className="reminder-grid">
+            <div className="reminder-list">
+              {pendingReminderCandidates.map(c => {
+                const inCooldown = isReminderInCooldown(reminderHistory, c.id, DEFAULT_COOLDOWN_HOURS);
+                return (
+                  <div
+                    key={c.id}
+                    className={`customer-row is-clickable ${reminderCustomerId === c.id ? "is-selected" : ""}`}
+                    onClick={() => selectReminderCustomer(c)}
+                  >
+                    <div className="avatar">{c.name[0]}</div>
+                    <div className="customer-meta">
+                      <b>{c.name}</b>
+                      <span>
+                        {c.daysSinceLastPayment !== null ? `${c.daysSinceLastPayment}d since last activity` : "Pending"}
+                        {" · "}
+                        {maskPhoneNumber(c.phone) === "No phone" ? (
+                          <span className="phone-missing-tag">No phone</span>
+                        ) : (
+                          maskPhoneNumber(c.phone)
+                        )}
+                        {inCooldown ? " · Reminded recently" : ""}
+                      </span>
+                    </div>
+                    <div className="customer-balance">
+                      <b>{money(c.balance)}</b>
+                      <span>Select</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="reminder-editor-card">
+              {selectedReminderCustomer ? (
+                <>
+                  <div className="reminder-editor-head">
+                    <b>{selectedReminderCustomer.name} · {money(selectedReminderCustomer.balance)}</b>
+                    {isReminderInCooldown(reminderHistory, selectedReminderCustomer.id, DEFAULT_COOLDOWN_HOURS) && (
+                      <span className="warn-pill">Cooldown: reminded within {DEFAULT_COOLDOWN_HOURS}h</span>
+                    )}
+                  </div>
+                  <div className="reminder-selectors">
+                    <select value={reminderLang} onChange={e => updateReminderTemplate(e.target.value, reminderTone)} aria-label="Reminder language">
+                      <option value="en-IN">English</option>
+                      <option value="hi-IN">हिन्दी (Hindi)</option>
+                      <option value="gu-IN">ગુજરાતી (Gujarati)</option>
+                    </select>
+                    <select value={reminderTone} onChange={e => updateReminderTemplate(reminderLang, e.target.value)} aria-label="Reminder tone">
+                      <option value="polite">Polite</option>
+                      <option value="friendly">Friendly</option>
+                      <option value="formal">Formal</option>
+                    </select>
+                  </div>
+                  <div className="phone-field-box">
+                    <label htmlFor="reminder-mobile-input" className="phone-field-label">Customer Mobile Number</label>
+                    <div className="phone-input-row">
+                      <select className="country-code-select" value="+91" disabled aria-label="Country code">
+                        <option value="+91">India (+91)</option>
+                      </select>
+                      <input
+                        id="reminder-mobile-input"
+                        type="tel"
+                        inputMode="numeric"
+                        value={reminderPhoneInput}
+                        onChange={e => { setReminderPhoneInput(e.target.value); setReminderPhoneSavedMsg(""); setReminderError(""); }}
+                        placeholder="Enter 10-digit mobile number"
+                      />
+                      <button type="button" className="icon-btn" onClick={handleSaveReminderPhone} aria-label="Save mobile number">
+                        <Pencil size={12}/> Save
+                      </button>
+                    </div>
+                    <small className={`phone-validation ${reminderPhoneCheck.ok ? "is-valid" : "is-invalid"}`}>
+                      {reminderPhoneCheck.ok ? "Valid mobile number" : reminderPhoneCheck.error}
+                    </small>
+                    {reminderPhoneSavedMsg && <small className="sec-status">{reminderPhoneSavedMsg}</small>}
+                  </div>
+                  <textarea
+                    className="reminder-textarea"
+                    rows={5}
+                    value={reminderDraft}
+                    onChange={e => setReminderDraft(e.target.value)}
+                    aria-label="Reminder message preview and editor"
+                  />
+                  {reminderError && <p className="lock-error">{reminderError}</p>}
+                  <div className="sec-row-actions" style={{ marginTop: 8 }}>
+                    <button type="button" className="secondary-btn" onClick={handleCopyReminder}>
+                      <Copy size={13}/> Copy Message
+                    </button>
+                    <button type="button" className="primary-btn" onClick={handleRequestWhatsAppApproval} disabled={!reminderPhoneCheck.ok}>
+                      <ExternalLink size={13}/> Review &amp; Open WhatsApp
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p className="empty">Select a customer on the left to prepare a polite WhatsApp reminder.</p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {reminderHistory.length > 0 && (
+          <div className="reminder-history-box">
+            <h4>Recent Reminder History</h4>
+            <div className="backup-list">
+              {reminderHistory.slice(0, 8).map(r => (
+                <div key={r.id} className="backup-item">
+                  <div>
+                    <b>{r.customerName} · {money(r.amount)} · {r.status}</b>
+                    <span>{new Date(r.createdAt).toLocaleString("en-IN")} · {r.channel} ({r.lang})</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      setReminderCustomerId(r.customerId);
+                      setReminderLang(r.lang || "en-IN");
+                      setReminderDraft(r.message);
+                    }}
+                  >
+                    Reuse Draft
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
       <footer>
         <div className="footer-bar">
           <span>© 2026 Dukaan Dost. All Rights Reserved.</span>
           <div className="footer-actions">
+            <button type="button" onClick={() => setShowPrivacyModal(true)}><FileText size={13}/> Privacy Policy</button>
+            <button type="button" onClick={() => { setPinStatusMsg(""); setRestoreError(""); setShowSecurityModal(true); }}><ShieldCheck size={13}/> Security</button>
             <button type="button" onClick={undoLast}><RotateCcw size={13}/> Undo last</button>
             <button type="button" onClick={resetDemo}><Trash2 size={13}/> Reset demo</button>
           </div>
@@ -965,5 +1758,201 @@ export default function App() {
         </div>
       </footer>
     </main>
+
+    {pendingDeleteTx && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm transaction deletion">
+        <div className="modal-card">
+          <div className="modal-head">
+            <h3><AlertTriangle size={16} color="#c93b3b"/> Delete Transaction?</h3>
+            <button type="button" className="icon-btn" onClick={() => setPendingDeleteTx(null)} aria-label="Close"><X size={14}/></button>
+          </div>
+          <p className="modal-desc">This will permanently remove the transaction and recalculate the customer's balance.</p>
+          <div className="modal-summary">
+            <div><span>Customer</span><b>{pendingDeleteTx.customerName}</b></div>
+            <div><span>Type</span><b>{pendingDeleteTx.type === "payment" ? "Payment (Jama)" : "Credit (Udhar)"}</b></div>
+            <div><span>Amount</span><b>{money(pendingDeleteTx.amount)}</b></div>
+            <div><span>Date</span><b>{new Date(pendingDeleteTx.date).toLocaleString("en-IN")}</b></div>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="secondary-btn" onClick={() => setPendingDeleteTx(null)}>Cancel</button>
+            <button type="button" className="danger-btn" onClick={confirmDeleteTransaction}><Trash2 size={13}/> Confirm Delete</button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {showSecurityModal && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Security and Privacy Settings">
+        <div className="modal-card modal-wide">
+          <div className="modal-head">
+            <h3><ShieldCheck size={16}/> Security &amp; Privacy</h3>
+            <button type="button" className="icon-btn" onClick={() => setShowSecurityModal(false)} aria-label="Close"><X size={14}/></button>
+          </div>
+
+          <div className="sec-section">
+            <h4>App Lock (4–6 Digit PIN)</h4>
+            <p className="sec-note">PINs are hashed in your browser using Web Crypto API (PBKDF2 + random salt). No PIN is stored in plain text.</p>
+            <form onSubmit={handleSavePin} className="sec-form">
+              {securityConfig.pinEnabled && (
+                <input type="password" inputMode="numeric" maxLength={6} value={currentPinInput} onChange={e => setCurrentPinInput(e.target.value.replace(/\D/g, ""))} placeholder="Current PIN" aria-label="Current PIN"/>
+              )}
+              <input type="password" inputMode="numeric" maxLength={6} value={newPin} onChange={e => setNewPin(e.target.value.replace(/\D/g, ""))} placeholder={securityConfig.pinEnabled ? "New PIN (4–6 digits)" : "Create PIN (4–6 digits)"} aria-label="New PIN"/>
+              <input type="password" inputMode="numeric" maxLength={6} value={confirmPin} onChange={e => setConfirmPin(e.target.value.replace(/\D/g, ""))} placeholder="Confirm PIN" aria-label="Confirm PIN"/>
+              <div className="sec-row-actions">
+                <button type="submit" className="primary-btn">{securityConfig.pinEnabled ? "Update PIN" : "Enable PIN"}</button>
+                {securityConfig.pinEnabled && (
+                  <button type="button" className="secondary-btn" onClick={handleDisablePin}>Disable PIN</button>
+                )}
+              </div>
+            </form>
+            {pinStatusMsg && <p className="sec-status">{pinStatusMsg}</p>}
+            {securityConfig.pinEnabled && (
+              <div className="voice-setting-row" style={{ marginTop: 10 }}>
+                <label htmlFor="auto-lock-select">Auto-lock inactivity</label>
+                <select id="auto-lock-select" value={securityConfig.autoLockMinutes} onChange={e => setSecurityConfig(prev => ({ ...prev, autoLockMinutes: Number(e.target.value) }))}>
+                  <option value={1}>1 minute</option>
+                  <option value={5}>5 minutes</option>
+                  <option value={15}>15 minutes</option>
+                  <option value={30}>30 minutes</option>
+                  <option value={0}>Off</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="sec-section">
+            <h4>Backup &amp; Restore</h4>
+            <p className="sec-note">Local snapshots are saved automatically in browser <code>localStorage</code> (not encrypted). Export a JSON file for safe off-device backup.</p>
+            <div className="sec-row-actions">
+              <button type="button" className="add-cust-btn" onClick={handleBackupNow}><Check size={13}/> Backup Now</button>
+              <button type="button" className="add-cust-btn" onClick={handleExportJSON}><Download size={13}/> Export JSON</button>
+              <label className="add-cust-btn" style={{ cursor: "pointer" }}>
+                <Upload size={13}/> Restore JSON
+                <input type="file" accept="application/json,.json" onChange={handleBackupFileChange} style={{ display: "none" }}/>
+              </label>
+            </div>
+            {restoreError && <p className="lock-error">{restoreError}</p>}
+            {backups.length > 0 && (
+              <div className="backup-list">
+                {backups.map((b, idx) => (
+                  <div key={idx} className="backup-item">
+                    <div>
+                      <b>{b.label || "Auto backup"}</b>
+                      <span>{new Date(b.createdAt).toLocaleString("en-IN")} · {b.data.customers.length} customers, {b.data.transactions.length} txns (v{b.schemaVersion})</span>
+                    </div>
+                    <button type="button" className="icon-btn" onClick={() => setPendingRestore(b)}>Restore</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="sec-section">
+            <h4>Privacy &amp; Account Reset</h4>
+            <div className="sec-row-actions">
+              <button type="button" className="secondary-btn" onClick={() => { setShowSecurityModal(false); setShowPrivacyModal(true); }}><FileText size={13}/> View Privacy Policy</button>
+              <button type="button" className="danger-btn" onClick={() => { setResetPinInput(""); setResetPinError(""); setShowResetConfirm(true); }}><Trash2 size={13}/> Reset All Data</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {pendingRestore && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm backup restore">
+        <div className="modal-card">
+          <div className="modal-head">
+            <h3>Restore Backup?</h3>
+            <button type="button" className="icon-btn" onClick={() => setPendingRestore(null)} aria-label="Close"><X size={14}/></button>
+          </div>
+          <p className="modal-desc">Restoring this backup will replace your current customers and transactions.</p>
+          <div className="modal-summary">
+            <div><span>Backup</span><b>{pendingRestore.label}</b></div>
+            <div><span>Created</span><b>{new Date(pendingRestore.createdAt).toLocaleString("en-IN")}</b></div>
+            <div><span>Records</span><b>{pendingRestore.data.customers.length} customers, {pendingRestore.data.transactions.length} transactions</b></div>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="secondary-btn" onClick={() => setPendingRestore(null)}>Cancel</button>
+            <button type="button" className="primary-btn" onClick={confirmRestoreBackup}>Confirm Restore</button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {showResetConfirm && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm reset all data">
+        <div className="modal-card">
+          <div className="modal-head">
+            <h3><AlertTriangle size={16} color="#c93b3b"/> Reset All Data?</h3>
+            <button type="button" className="icon-btn" onClick={() => setShowResetConfirm(false)} aria-label="Close"><X size={14}/></button>
+          </div>
+          <p className="modal-desc">This will permanently delete all customers and transactions. This action cannot be undone unless you have a JSON backup.</p>
+          <form onSubmit={handleConfirmResetAllData}>
+            {securityConfig.pinEnabled && (
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={resetPinInput}
+                onChange={e => { setResetPinInput(e.target.value.replace(/\D/g, "")); setResetPinError(""); }}
+                placeholder="Enter PIN to confirm reset"
+                aria-label="Enter PIN to confirm reset"
+                className="modal-input"
+              />
+            )}
+            {resetPinError && <p className="lock-error">{resetPinError}</p>}
+            <div className="modal-actions">
+              <button type="button" className="secondary-btn" onClick={() => setShowResetConfirm(false)}>Cancel</button>
+              <button type="submit" className="danger-btn">Reset Everything</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    )}
+
+    {pendingWhatsAppApproval && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Approve WhatsApp Reminder">
+        <div className="modal-card">
+          <div className="modal-head">
+            <h3><ExternalLink size={16}/> Approve WhatsApp Reminder</h3>
+            <button type="button" className="icon-btn" onClick={() => setPendingWhatsAppApproval(null)} aria-label="Close"><X size={14}/></button>
+          </div>
+          <p className="modal-desc">
+            Opening WhatsApp will prefill this message. You must manually press <strong>Send</strong> in WhatsApp. Dukaan Dost records this as &ldquo;WhatsApp opened&rdquo;, not delivered.
+          </p>
+          <div className="modal-summary">
+            <div><span>Customer</span><b>{pendingWhatsAppApproval.customer.name}</b></div>
+            <div><span>Phone</span><b>+{pendingWhatsAppApproval.phone}</b></div>
+            <div><span>Pending Amount</span><b>{money(pendingWhatsAppApproval.customer.balance)}</b></div>
+          </div>
+          <pre className="approval-preview">{pendingWhatsAppApproval.message}</pre>
+          <div className="modal-actions">
+            <button type="button" className="secondary-btn" onClick={() => setPendingWhatsAppApproval(null)}>Cancel</button>
+            <button type="button" className="primary-btn" onClick={confirmOpenWhatsApp}>Open WhatsApp</button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {showPrivacyModal && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Privacy Policy">
+        <div className="modal-card modal-wide">
+          <div className="modal-head">
+            <h3><FileText size={16}/> Privacy Policy</h3>
+            <button type="button" className="icon-btn" onClick={() => setShowPrivacyModal(false)} aria-label="Close"><X size={14}/></button>
+          </div>
+          <div className="privacy-body">
+            <p><strong>1. Data Stored:</strong> Dukaan Dost stores only the shop ledger data you enter: customer names, optional phone numbers, transaction amounts, types (Udhar/Jama), notes, timestamps, and voice/security preferences.</p>
+            <p><strong>2. Where Data Is Stored:</strong> All ledger data and automatic local backups are stored in your browser's <code>localStorage</code> on your device. Browser <code>localStorage</code> is not encrypted and can be cleared or accessed by anyone with access to your browser profile or device.</p>
+            <p><strong>3. External Services &amp; Voice Recognition:</strong> Dukaan Dost does not transmit your customer ledger to any Dukaan Dost server. Voice recognition uses your browser's Web Speech API, which may send audio to your browser or operating-system speech service provider under their own privacy terms. If you enable External AI mode, only minimal aggregated business totals and first names (never phone numbers or full records) are sent to the configured AI provider. When you approve opening WhatsApp, the prepared reminder message is shared with WhatsApp via click-to-chat.</p>
+            <p><strong>4. Export, Backup &amp; Deletion:</strong> You can export your data as CSV or JSON, restore from a JSON backup, or permanently reset all data at any time from Security &amp; Privacy.</p>
+            <p><strong>5. User Responsibility:</strong> You are responsible for keeping your device secure, remembering your PIN, and saving JSON backups off-device if needed.</p>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="primary-btn" onClick={() => setShowPrivacyModal(false)}>Close</button>
+          </div>
+        </div>
+      </div>
+    )}
   </div>;
 }

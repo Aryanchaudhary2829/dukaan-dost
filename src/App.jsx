@@ -944,26 +944,26 @@ export default function App() {
           </div>
         </div>
       </section>
-      <footer style={{padding: "1rem", textAlign: "center"}}>
-  <div>
-    <span>© 2026 Dukaan Dost. All Rights Reserved.</span>
-  </div>
-  <div style={{marginTop: "0.5rem", fontSize: "0.85rem", color: "#555"}}>
-    Dukaan Dost and its original source code, software implementation, system architecture, UI designs, branding, documentation, and associated project materials are proprietary intellectual property of their respective owner.
-    <br/>
-    No person or organization may copy, reproduce, modify, redistribute, publish, sell, sublicense, or commercially exploit these materials without prior written authorization from the owner, except as permitted by applicable law.
-    <br/>
-    Customer data is stored locally in the browser's <code>localStorage</code> and never transmitted to external servers.
-    <br/>
-    Voice commands are processed locally using the Web Speech API; no audio is sent to any server.
-    <br/>
-    For permission requests, contact <a href="mailto:placeholder@example.com">placeholder@example.com</a>.
-  </div>
-  <div style={{marginTop: "0.5rem"}}>
-    <button type="button" onClick={undoLast}><RotateCcw size={13}/> Undo last</button>
-    <button type="button" onClick={resetDemo}><Trash2 size={13}/> Reset demo</button>
-  </div>
-</footer>
+      <footer>
+        <div className="footer-bar">
+          <span>© 2026 Dukaan Dost. All Rights Reserved.</span>
+          <div className="footer-actions">
+            <button type="button" onClick={undoLast}><RotateCcw size={13}/> Undo last</button>
+            <button type="button" onClick={resetDemo}><Trash2 size={13}/> Reset demo</button>
+          </div>
+        </div>
+        <div className="footer-legal" aria-label="Ownership and privacy notice">
+          <p>
+            <strong>Ownership &amp; Confidentiality:</strong> Dukaan Dost and its original source code, software implementation, system architecture, UI designs, branding, documentation, and associated project materials are proprietary intellectual property of their respective owner. No person or organization may copy, reproduce, modify, redistribute, publish, sell, sublicense, or commercially exploit these materials without prior written authorization from the owner, except as permitted by applicable law.
+          </p>
+          <p>
+            <strong>Privacy &amp; Data Handling:</strong> Customer records and transactions are stored locally in your browser's <code>localStorage</code> and are not transmitted to any Dukaan Dost server. Voice recognition uses your browser's Web Speech API, which may rely on browser or operating-system speech services subject to their privacy terms.
+          </p>
+          <p>
+            For permission requests or inquiries, contact <a href="mailto:placeholder@example.com">placeholder@example.com</a>.
+          </p>
+        </div>
+      </footer>
     </main>
   </div>;
 }
